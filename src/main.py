@@ -1,6 +1,7 @@
 from datetime import datetime, timezone
 import json
 from pathlib import Path
+import sys
 from urllib.parse import urljoin
 import time
 
@@ -15,6 +16,12 @@ CACHE_DIR = Path("cache")
 OUTPUT_DIR = Path("output")
 BOOKS_FILE = OUTPUT_DIR / "books.json"
 ERRORS_FILE = OUTPUT_DIR / "errors.json"
+RUN_REPORT_FILE = OUTPUT_DIR / "run-report.json"
+
+FAKE_BOOK_URL = (
+    "https://books.toscrape.com/catalogue/"
+    "stage-5-fake-book-does-not-exist/index.html"
+)
 
 HEADERS = {
     "User-Agent": "FlyRankInternship-A9/1.0 (+https://github.com/shaikinzamam/polite-scraper)"
@@ -22,6 +29,10 @@ HEADERS = {
 
 TIMEOUT = 10
 DELAY = 0.5
+
+
+class PageFetchError(Exception):
+    pass
 
 
 class BookRecord(BaseModel):
@@ -53,48 +64,76 @@ def cache_path_for_book(book_number):
     return CACHE_DIR / f"book-{book_number:03d}.html"
 
 
-def fetch_html(url, cache_file, label):
+def fetch_html(url, cache_file, label, run_stats):
     CACHE_DIR.mkdir(exist_ok=True)
 
     if cache_file.exists():
         html = cache_file.read_text(encoding="utf-8")
 
+        run_stats["cache_hits"] += 1
         print(f"CACHE HIT {label}")
         return html
 
-    print(f"FETCH {label}")
+    for attempt in range(2):
+        print(f"FETCH {label} attempt={attempt + 1}")
 
-    response = requests.get(
-        url,
-        headers=HEADERS,
-        timeout=TIMEOUT
-    )
+        try:
+            response = requests.get(
+                url,
+                headers=HEADERS,
+                timeout=TIMEOUT
+            )
+        except (requests.Timeout, requests.ConnectionError) as error:
+            # Wait before a retry or before moving to another real request.
+            time.sleep(DELAY)
 
-    if response.status_code != 200:
-        raise Exception(
-            f"Failed to fetch {url}. Status: {response.status_code}"
-        )
+            if attempt == 0:
+                print(f"RETRY {label} reason={type(error).__name__}")
+                continue
 
-    response.encoding = "utf-8"
-    html = response.text
+            raise PageFetchError(
+                f"{type(error).__name__}: {error}"
+            ) from error
+        except requests.RequestException as error:
+            time.sleep(DELAY)
+            raise PageFetchError(
+                f"{type(error).__name__}: {error}"
+            ) from error
 
-    cache_file.write_text(
-        html,
-        encoding="utf-8"
-    )
+        # Every real HTTP request is followed by the politeness delay.
+        time.sleep(DELAY)
 
-    print(f"status={response.status_code}")
-    print(f"response_size={len(response.content)} bytes")
+        if response.status_code == 200:
+            response.encoding = "utf-8"
+            html = response.text
 
-    # Be polite before making another real request
-    time.sleep(DELAY)
+            cache_file.write_text(
+                html,
+                encoding="utf-8"
+            )
 
-    return html
+            run_stats["pages_fetched"] += 1
+            print(f"status={response.status_code}")
+            print(f"response_size={len(response.content)} bytes")
+            return html
+
+        if 500 <= response.status_code <= 599 and attempt == 0:
+            print(f"RETRY {label} status={response.status_code}")
+            continue
+
+        raise PageFetchError(f"HTTP {response.status_code}")
+
+    raise PageFetchError("Request failed after one retry")
 
 
-def fetch_page(url, page_number):
+def fetch_page(url, page_number, run_stats):
     cache_file = cache_path_for_page(page_number)
-    return fetch_html(url, cache_file, f"page={page_number}")
+    return fetch_html(
+        url,
+        cache_file,
+        f"page={page_number}",
+        run_stats
+    )
 
 
 def extract_book_links(html, page_url):
@@ -133,7 +172,7 @@ def get_next_page(html, page_url):
     )
 
 
-def discover_books():
+def discover_books(run_stats):
     current_url = START_URL
 
     all_book_urls = []
@@ -147,7 +186,8 @@ def discover_books():
 
         html = fetch_page(
             current_url,
-            page_number
+            page_number,
+            run_stats
         )
 
         catalogue_pages += 1
@@ -224,23 +264,38 @@ def extract_raw_book(html, product_url, source_page):
     }
 
 
-def extract_all_book_details(book_urls, source_pages):
+def record_failed_page(run_stats, book_url, reason):
+    run_stats["failed_pages"] += 1
+    run_stats["failures"].append({
+        "url": book_url,
+        "reason": reason
+    })
+    print(f"FAILED url={book_url} reason={reason}")
+
+
+def extract_all_book_details(book_urls, source_pages, run_stats):
     raw_records = []
 
     for book_number, book_url in enumerate(book_urls, start=1):
         cache_file = cache_path_for_book(book_number)
-        html = fetch_html(
-            book_url,
-            cache_file,
-            f"book={book_number}"
-        )
 
-        record = extract_raw_book(
-            html,
-            book_url,
-            source_pages[book_url]
-        )
-        raw_records.append(record)
+        try:
+            html = fetch_html(
+                book_url,
+                cache_file,
+                f"book={book_number}",
+                run_stats
+            )
+
+            record = extract_raw_book(
+                html,
+                book_url,
+                source_pages[book_url]
+            )
+            raw_records.append(record)
+        except Exception as error:
+            record_failed_page(run_stats, book_url, str(error))
+            continue
 
     if raw_records:
         print()
@@ -307,7 +362,56 @@ def validate_and_store(raw_records):
     return valid_records, errors
 
 
+def create_run_stats(failure_test):
+    return {
+        "start_time": datetime.now(timezone.utc).isoformat(),
+        "duration_seconds": 0.0,
+        "pages_fetched": 0,
+        "cache_hits": 0,
+        "valid_records": 0,
+        "invalid_records": 0,
+        "failed_pages": 0,
+        "failure_test": failure_test,
+        "failures": []
+    }
+
+
+def write_run_report(run_stats, start_clock):
+    run_stats["duration_seconds"] = round(
+        time.perf_counter() - start_clock,
+        3
+    )
+    write_json(RUN_REPORT_FILE, run_stats)
+
+
+def run_scraper(failure_test=False):
+    start_clock = time.perf_counter()
+    run_stats = create_run_stats(failure_test)
+
+    try:
+        book_urls, source_pages = discover_books(run_stats)
+
+        if failure_test:
+            book_urls.append(FAKE_BOOK_URL)
+            source_pages[FAKE_BOOK_URL] = START_URL
+            print(f"failure_test_url={FAKE_BOOK_URL}")
+
+        raw_records = extract_all_book_details(
+            book_urls,
+            source_pages,
+            run_stats
+        )
+        valid_records, errors = validate_and_store(raw_records)
+
+        run_stats["valid_records"] = len(valid_records)
+        run_stats["invalid_records"] = len(errors)
+    finally:
+        write_run_report(run_stats, start_clock)
+
+    print(f"failed_pages={run_stats['failed_pages']}")
+
+    return run_stats
+
+
 if __name__ == "__main__":
-    book_urls, source_pages = discover_books()
-    raw_records = extract_all_book_details(book_urls, source_pages)
-    validate_and_store(raw_records)
+    run_scraper(failure_test="--test-failure" in sys.argv[1:])
