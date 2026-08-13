@@ -6,11 +6,15 @@ import time
 
 import requests
 from bs4 import BeautifulSoup
+from pydantic import BaseModel, ConfigDict, ValidationError, field_validator
 
 BASE_URL = "https://books.toscrape.com/"
 START_URL = "https://books.toscrape.com/catalogue/page-1.html"
 
 CACHE_DIR = Path("cache")
+OUTPUT_DIR = Path("output")
+BOOKS_FILE = OUTPUT_DIR / "books.json"
+ERRORS_FILE = OUTPUT_DIR / "errors.json"
 
 HEADERS = {
     "User-Agent": "FlyRankInternship-A9/1.0 (+https://github.com/shaikinzamam/polite-scraper)"
@@ -18,6 +22,27 @@ HEADERS = {
 
 TIMEOUT = 10
 DELAY = 0.5
+
+
+class BookRecord(BaseModel):
+    model_config = ConfigDict(strict=True, extra="forbid")
+
+    title: str
+    product_url: str
+    price_text: str
+    price_gbp: float
+    availability_text: str
+    rating_text: str
+    description: str | None
+    source_page: str
+    fetched_at: str
+
+    @field_validator("product_url")
+    @classmethod
+    def product_url_must_use_https(cls, value):
+        if not value.startswith("https://"):
+            raise ValueError("product_url must start with https://")
+        return value
 
 
 def cache_path_for_page(page_number):
@@ -227,6 +252,62 @@ def extract_all_book_details(book_urls, source_pages):
     return raw_records
 
 
+def normalize_record(raw_record):
+    price_text = raw_record["price_text"]
+
+    if not price_text.startswith("£"):
+        raise ValueError("price_text must start with £")
+
+    normalized_record = raw_record.copy()
+    normalized_record["price_gbp"] = float(price_text.removeprefix("£"))
+
+    return normalized_record
+
+
+def write_json(file_path, data):
+    OUTPUT_DIR.mkdir(exist_ok=True)
+    file_path.write_text(
+        json.dumps(data, indent=2, ensure_ascii=False),
+        encoding="utf-8"
+    )
+
+
+def validate_and_store(raw_records):
+    valid_records = []
+    errors = []
+    seen_product_urls = set()
+
+    for raw_record in raw_records:
+        product_url = raw_record.get("product_url")
+
+        if product_url in seen_product_urls:
+            continue
+
+        seen_product_urls.add(product_url)
+
+        try:
+            normalized_record = normalize_record(raw_record)
+            validated_record = BookRecord.model_validate(normalized_record)
+            valid_records.append(validated_record.model_dump())
+        except (KeyError, TypeError, ValueError, ValidationError) as error:
+            errors.append({
+                "product_url": product_url,
+                "record": raw_record,
+                "reason": str(error)
+            })
+
+    write_json(BOOKS_FILE, valid_records)
+    write_json(ERRORS_FILE, errors)
+
+    print()
+    print(f"valid_records={len(valid_records)}")
+    print(f"invalid_records={len(errors)}")
+    print(f"unique_records={len(valid_records)}")
+
+    return valid_records, errors
+
+
 if __name__ == "__main__":
     book_urls, source_pages = discover_books()
-    extract_all_book_details(book_urls, source_pages)
+    raw_records = extract_all_book_details(book_urls, source_pages)
+    validate_and_store(raw_records)
